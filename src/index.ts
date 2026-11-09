@@ -1,21 +1,17 @@
 import { env } from 'cloudflare:workers';
 import { Compression, EtagMismatch, PMTiles, RangeResponse, ResolvedValueCache, Source, TileType } from './shared2';
 import { pmtiles_path, tileJSON, tile_path } from './shared';
+import { createOriginMatcher } from './cors';
 
-const ALLOWED_ORIGINS = new Set(
-  (env.ALLOWED_ORIGINS ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean),
-);
-const ALLOW_ANY_ORIGIN = ALLOWED_ORIGINS.has('*');
+const getAllowedOrigin = createOriginMatcher(env.ALLOWED_ORIGINS);
 
-function getAllowedOrigin(origin: string | null): string {
-  if (ALLOW_ANY_ORIGIN) return '*';
-  return origin && ALLOWED_ORIGINS.has(origin) ? origin : '';
-}
+// Browsers get a shorter lifetime than the edge because /__purge-cache can't reach them, so after an archive swap they
+// show old tiles for no longer than BROWSER_CACHE_MAX_AGE. Cloudflare reads CDN-Cache-Control first; browsers ignore it.
+const CACHE_CONTROL_HEADER = `public, max-age=${env.BROWSER_CACHE_MAX_AGE || 3600}`;
 
-const CACHE_CONTROL_HEADER = `max-age=${env.CACHE_MAX_AGE || 86400}`;
+const CDN_CACHE_CONTROL_HEADER = `public, max-age=${env.CACHE_MAX_AGE || 86400}`;
+
+const PURGE_PATH = '/__purge-cache';
 
 const SPRITE_PATHS = new Set(['sprite.json', 'sprite@2x.json', 'sprite.png', 'sprite@2x.png']);
 
@@ -90,118 +86,93 @@ function getPMTiles(name: string): PMTiles {
   return p;
 }
 
-function cacheHitResponse(cached: Response, allowedOrigin: string): Response {
-  const resp = new Response(cached.body, cached);
-  if (allowedOrigin) resp.headers.set('Access-Control-Allow-Origin', allowedOrigin);
-  resp.headers.set('Vary', 'Origin');
-  resp.headers.set('X-Worker-Cache', 'HIT');
-  return resp;
+function tileEtag(archiveEtag: string | undefined, suffix: string): string | undefined {
+  return archiveEtag ? `"${archiveEtag}/${suffix}"` : undefined;
+}
+
+// Deliberately unauthenticated: a purge only costs a temporary rise in R2 reads while the cache refills.
+async function purgeCache(ctx: ExecutionContext): Promise<Response> {
+  if (!ctx.cache) return new Response('Workers Cache is not enabled', { status: 501 });
+
+  const result = await ctx.cache.purge({ purgeEverything: true });
+  return Response.json(result, {
+    status: result.success ? 200 : 502,
+    headers: { 'Cache-Control': 'no-store' },
+  });
 }
 
 export default {
   async fetch(request: Request, _env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (request.method === 'POST' && url.pathname === PURGE_PATH) return purgeCache(ctx);
     if (request.method !== 'GET') return new Response(undefined, { status: 405 });
 
     const allowedOrigin = getAllowedOrigin(request.headers.get('Origin'));
 
-    const url = new URL(request.url);
-    const cache = caches.default;
+    const respond = (body: BodyInit | null | undefined, headers: Headers, status: number) => {
+      if (!headers.has('Cache-Control')) headers.set('Cache-Control', CACHE_CONTROL_HEADER);
+      if (!headers.has('CDN-Cache-Control')) headers.set('CDN-Cache-Control', CDN_CACHE_CONTROL_HEADER);
+      if (allowedOrigin) headers.set('Access-Control-Allow-Origin', allowedOrigin);
+      // Workers Cache stores one copy per Origin value, so a copy with one origin's CORS header is never served to
+      // another origin. Every response must keep this header.
+      headers.set('Vary', 'Origin');
+      return new Response(body, { headers, status });
+    };
 
-    const cacheableResponse = (body: ArrayBuffer | string | undefined, cacheableHeaders: Headers, status: number) => {
-      cacheableHeaders.set('Cache-Control', CACHE_CONTROL_HEADER);
-      const cacheable = new Response(body, {
-        headers: cacheableHeaders,
-        status: status,
-      });
+    const serveBucketObject = async (notFoundMessage: string, headersFor: (o: R2Object) => Record<string, string>) => {
+      const bucketKey = decodeURIComponent(url.pathname).slice(1);
+      const o = await env.BUCKET.get(bucketKey);
+      if (!o) {
+        return new Response(notFoundMessage, { status: 404 });
+      }
 
-      ctx.waitUntil(cache.put(request.url, cacheable));
+      const headers = new Headers(headersFor(o));
+      const storedCacheControl = o.httpMetadata?.cacheControl;
+      if (storedCacheControl) {
+        headers.set('Cache-Control', storedCacheControl);
+        headers.set('CDN-Cache-Control', storedCacheControl);
+      }
+      headers.set('ETag', o.httpEtag);
 
-      const respHeaders = new Headers(cacheableHeaders);
-      if (allowedOrigin) respHeaders.set('Access-Control-Allow-Origin', allowedOrigin);
-      respHeaders.set('Vary', 'Origin');
-      respHeaders.set('X-Worker-Cache', 'MISS');
-      return new Response(body, { headers: respHeaders, status: status });
+      return respond(o.body, headers, 200);
     };
 
     if (SPRITE_PATHS.has(url.pathname.split('/').pop() || '')) {
-      // Serve these direct from the bucket or cache
-      const cached = await cache.match(request.url);
-
-      if (cached) {
-        return cacheHitResponse(cached, allowedOrigin);
-      }
-
-      // Rip from R2 bucket
-      const bucketKey = decodeURIComponent(url.pathname).slice(1);
-      const resp = await env.BUCKET.get(bucketKey);
-      if (!resp) {
-        return new Response('Sprites not found', { status: 404 });
-      }
-
-      const o = resp as R2ObjectBody;
-      const a = await o.arrayBuffer();
-      const cacheableHeaders = new Headers();
-      cacheableHeaders.set('Cache-Control', CACHE_CONTROL_HEADER);
-      cacheableHeaders.set(
-        'Content-Type',
-        o.httpMetadata?.contentType || (url.pathname.endsWith('.json') ? 'application/json' : 'image/png'),
-      );
-      cacheableHeaders.set('ETag', o.etag);
-
-      return cacheableResponse(a, cacheableHeaders, 200);
+      const fallbackType = url.pathname.endsWith('.json') ? 'application/json' : 'image/png';
+      return serveBucketObject('Sprites not found', (o) => ({
+        'Content-Type': o.httpMetadata?.contentType || fallbackType,
+      }));
     }
 
     if (url.pathname.startsWith('/font/')) {
-      // Serve these direct from the bucket or cache
-      const cached = await cache.match(request.url);
-
-      if (cached) {
-        return cacheHitResponse(cached, allowedOrigin);
-      }
-
-      // Rip from R2 bucket
-      const bucketKey = decodeURIComponent(url.pathname).slice(1);
-      const resp = await env.BUCKET.get(bucketKey);
-
-      if (!resp) {
-        return new Response('Font not found', { status: 404 });
-      }
-
-      const o = resp as R2ObjectBody;
-      const a = await o.arrayBuffer();
-      const cacheableHeaders = new Headers();
-      cacheableHeaders.set('Cache-Control', CACHE_CONTROL_HEADER);
-      cacheableHeaders.set('Content-Type', 'application/x-protobuf');
-      // pregzipped
-      cacheableHeaders.set('Content-Encoding', 'gzip');
-      cacheableHeaders.set('ETag', o.etag);
-
-      return cacheableResponse(a, cacheableHeaders, 200);
+      return serveBucketObject('Font not found', () => ({
+        'Content-Type': 'application/x-protobuf',
+        // Fonts are stored pre-gzipped in the bucket.
+        'Content-Encoding': 'gzip',
+      }));
     }
 
     const { ok, name, tile, ext } = tile_path(url.pathname);
 
     if (ok) {
-      const cached = await cache.match(request.url);
-      if (cached) {
-        return cacheHitResponse(cached, allowedOrigin);
-      }
-
-      const cacheableHeaders = new Headers();
+      const headers = new Headers();
       const p = getPMTiles(name);
       try {
         const pHeader = await p.getHeader();
 
         if (!tile) {
-          cacheableHeaders.set('Content-Type', 'application/json');
+          headers.set('Content-Type', 'application/json');
+          const etag = tileEtag(pHeader.etag, 'tilejson');
+          if (etag) headers.set('ETag', etag);
 
           const t = tileJSON(pHeader, await p.getMetadata(), env.PUBLIC_HOSTNAME || url.hostname, name);
 
-          return cacheableResponse(JSON.stringify(t), cacheableHeaders, 200);
+          return respond(JSON.stringify(t), headers, 200);
         }
 
         if (tile[0] < pHeader.minZoom || tile[0] > pHeader.maxZoom) {
-          return cacheableResponse(undefined, cacheableHeaders, 404);
+          return respond(undefined, headers, 404);
         }
 
         for (const pair of [
@@ -217,7 +188,7 @@ export default {
               // allow this for now. Eventually we will delete this in favor of .mvt
               continue;
             }
-            return cacheableResponse(`Bad request: requested .${ext} but archive has type .${pair[1]}`, cacheableHeaders, 400);
+            return respond(`Bad request: requested .${ext} but archive has type .${pair[1]}`, headers, 400);
           }
         }
 
@@ -225,32 +196,35 @@ export default {
 
         switch (pHeader.tileType) {
           case TileType.Mvt:
-            cacheableHeaders.set('Content-Type', 'application/x-protobuf');
+            headers.set('Content-Type', 'application/x-protobuf');
             break;
           case TileType.Png:
-            cacheableHeaders.set('Content-Type', 'image/png');
+            headers.set('Content-Type', 'image/png');
             break;
           case TileType.Jpeg:
-            cacheableHeaders.set('Content-Type', 'image/jpeg');
+            headers.set('Content-Type', 'image/jpeg');
             break;
           case TileType.Webp:
-            cacheableHeaders.set('Content-Type', 'image/webp');
+            headers.set('Content-Type', 'image/webp');
             break;
           case TileType.Avif:
-            cacheableHeaders.set('Content-Type', 'image/avif');
+            headers.set('Content-Type', 'image/avif');
             break;
           case TileType.Mlt:
-            cacheableHeaders.set('Content-Type', 'application/vnd.maplibre-tile');
+            headers.set('Content-Type', 'application/vnd.maplibre-tile');
             break;
         }
 
+        const etag = tileEtag(pHeader.etag, `${tile[0]}/${tile[1]}/${tile[2]}`);
+        if (etag) headers.set('ETag', etag);
+
         if (tiledata) {
-          return cacheableResponse(tiledata.data, cacheableHeaders, 200);
+          return respond(tiledata.data, headers, 200);
         }
-        return cacheableResponse(undefined, cacheableHeaders, 204);
+        return respond(undefined, headers, 204);
       } catch (e) {
         if (e instanceof KeyNotFoundError) {
-          return cacheableResponse('Archive not found', cacheableHeaders, 404);
+          return respond('Archive not found', headers, 404);
         }
         throw e;
       }
