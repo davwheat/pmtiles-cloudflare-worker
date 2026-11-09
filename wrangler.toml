@@ -1,14 +1,43 @@
 name = "osm-basemap-tiles"
 main = "src/index.ts"
-compatibility_date = "2026-05-06"
+compatibility_date = "2026-11-08"
 
 r2_buckets = [
   { binding = "BUCKET", preview_bucket_name = "osm-tiles", bucket_name = "osm-tiles" },
 ]
 
 [vars]
-ALLOWED_ORIGINS = "https://mastdatabase.co.uk,https://internal.mastdatabase.co.uk,http://localhost,http://localhost:8000,http://localhost:8001,http://localhost:8080,http://localhost:8687,http://localhost:5500,http://localhost:8787,http://localhost:8788,https://railmap.davwheat.dev,https://maplibre.org,http://localhost,https://enrgbrowser.com,https://pmtiles.io,https://wheresmyplatform.com,https://realtimetrains.co.uk,https://www.realtimetrains.co.uk,https://darwinbrowser.com,https://router.ilovetrains.co.uk"
+ALLOWED_ORIGINS = [
+  # Production
+  "https://mastdatabase.co.uk",
+  "https://internal.mastdatabase.co.uk",
+  "https://railmap.davwheat.dev",
+  "https://enrgbrowser.com",
+  "https://wheresmyplatform.com",
+  "https://realtimetrains.co.uk",
+  "https://www.realtimetrains.co.uk",
+  "https://darwinbrowser.com",
+  "https://router.ilovetrains.co.uk",
+
+  # Local development
+  "http://localhost",
+  "http://localhost:5500",
+  "http://localhost:8000",
+  "http://localhost:8001",
+  "http://localhost:8080",
+  "http://localhost:8687",
+  "http://localhost:8787",
+  "http://localhost:8788",
+
+  # Third-party archive viewers, for debugging tilesets
+  "https://maplibre.org",
+  "https://pmtiles.io",
+]
 CACHE_MAX_AGE = 86400
+BROWSER_CACHE_MAX_AGE = 3600
+
+[cache]
+enabled = true
 
 [placement]
 mode = "smart"
