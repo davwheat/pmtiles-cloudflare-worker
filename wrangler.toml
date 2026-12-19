@@ -18,6 +18,8 @@ ALLOWED_ORIGINS = [
   "https://www.realtimetrains.co.uk",
   "https://darwinbrowser.com",
   "https://tflbrowser.com",
+  "https://nrebrowser.com",
+  "https://berthbrowser.com",
   "https://router.ilovetrains.co.uk",
 
   # Local development
