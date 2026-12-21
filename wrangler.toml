@@ -21,6 +21,8 @@ ALLOWED_ORIGINS = [
   "https://nrebrowser.com",
   "https://berthbrowser.com",
   "https://router.ilovetrains.co.uk",
+  "https://onourlines.co.uk",
+  "https://*.onourlines.co.uk",
 
   # Local development
   "http://localhost",
